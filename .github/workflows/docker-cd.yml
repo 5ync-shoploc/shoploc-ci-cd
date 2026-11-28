@@ -1,0 +1,66 @@
+name: Centralized Docker CD
+
+# Construit l'image Docker du dépôt appelant et la publie sur GHCR :
+#   ghcr.io/5ync-shoploc/<dépôt>:develop  (dernière version)
+#   ghcr.io/5ync-shoploc/<dépôt>:<sha>    (version exacte du commit)
+# Le déploiement sur la VM (job "deploy") sera ajouté quand le runner y sera installé.
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Nom du service dans le docker-compose de shoploc-infrastructure (ex. order-service)
+        required: true
+        type: string
+      kind:
+        description: maven (services Java) ou node (front)
+        required: false
+        type: string
+        default: maven
+    secrets:
+      GH_PACKAGES_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    name: Construire et publier l'image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        if: inputs.kind == 'maven'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build the jar (parent POM from GitHub Packages)
+        if: inputs.kind == 'maven'
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: mvn --batch-mode --no-transfer-progress -s docker-maven-settings.xml clean package -DskipTests
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:develop
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
