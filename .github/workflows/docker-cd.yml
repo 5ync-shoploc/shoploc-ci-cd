@@ -3,14 +3,14 @@ name: Centralized Docker CD
 # 1. Construit l'image Docker du dépôt appelant et la publie sur GHCR :
 #      ghcr.io/5ync-shoploc/<dépôt>:<branche>   (develop ou main : dernière version de la branche)
 #      ghcr.io/5ync-shoploc/<dépôt>:<sha>       (version exacte du commit, pour revenir en arrière)
-# 2. Déploie le service sur la VM, via le runner installé dessus (étiquette shoploc-vm),
-#    uniquement si la VM suit cette branche (TAG=develop ou TAG=main dans son fichier .env).
+# 2. Met à jour le service sur le cluster Kubernetes, via le runner installé sur la VM principale
+#    (étiquette shoploc-vm), uniquement si le cluster suit cette branche (TAG dans le .env).
 
 on:
   workflow_call:
     inputs:
       service:
-        description: Nom du service dans le docker-compose de shoploc-infrastructure (ex. order-service)
+        description: Nom du déploiement Kubernetes (ex. order-service)
         required: true
         type: string
       kind:
@@ -67,34 +67,39 @@ jobs:
             ghcr.io/${{ github.repository }}:${{ github.sha }}
 
   deploy:
-    name: Déployer sur la VM
+    name: Déployer sur Kubernetes
     needs: image
     runs-on: [self-hosted, shoploc-vm]
-    # un seul déploiement à la fois sur la VM
+    # un seul déploiement à la fois sur le cluster
     concurrency:
       group: shoploc-vm-deploy
       cancel-in-progress: false
 
     steps:
-      - name: Mettre à jour le service
+      - name: Mettre à jour le service (sans coupure)
         env:
           SERVICE: ${{ inputs.service }}
           BRANCH: ${{ github.ref_name }}
+          KUBECONFIG: /etc/rancher/k3s/k3s.yaml
         run: |
           cd /opt/shoploc/shoploc-infrastructure
           VM_TAG=$(grep -E '^TAG=' .env | cut -d= -f2)
           if [ "$VM_TAG" != "$BRANCH" ]; then
-            echo "La VM suit TAG=$VM_TAG : rien à déployer pour la branche $BRANCH."
+            echo "Le cluster suit TAG=$VM_TAG : rien à déployer pour la branche $BRANCH."
             exit 0
           fi
           git pull --ff-only
-          docker compose pull "$SERVICE"
+          # Redémarrage progressif : chaque copie est remplacée par une copie neuve
+          # (nouvelle image téléchargée) seulement quand la précédente est prête.
+          kubectl -n shoploc rollout restart deployment/"$SERVICE"
+          kubectl -n shoploc rollout status deployment/"$SERVICE" --timeout=15m
           if [ "$SERVICE" = "config-server" ]; then
             # nouvelle configuration : les services Java doivent la relire
-            docker compose up -d --wait config-server
-            docker compose restart catalog-service order-service identity-service api-gateway
-          else
-            docker compose up -d "$SERVICE"
+            for d in catalog-service order-service identity-service api-gateway; do
+              kubectl -n shoploc rollout restart deployment/"$d"
+            done
+            for d in catalog-service order-service identity-service api-gateway; do
+              kubectl -n shoploc rollout status deployment/"$d" --timeout=15m
+            done
           fi
-          docker image prune -f
-          docker compose ps
+          kubectl -n shoploc get pods -o wide
