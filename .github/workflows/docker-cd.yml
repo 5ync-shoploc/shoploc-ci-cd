@@ -1,0 +1,105 @@
+name: Centralized Docker CD
+
+# 1. Construit l'image Docker du dépôt appelant et la publie sur GHCR :
+#      ghcr.io/5ync-shoploc/<dépôt>:<branche>   (develop ou main : dernière version de la branche)
+#      ghcr.io/5ync-shoploc/<dépôt>:<sha>       (version exacte du commit, pour revenir en arrière)
+# 2. Met à jour le service sur le cluster Kubernetes, via le runner installé sur la VM principale
+#    (étiquette shoploc-vm), uniquement si le cluster suit cette branche (TAG dans le .env).
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Nom du déploiement Kubernetes (ex. order-service)
+        required: true
+        type: string
+      kind:
+        description: maven (services Java) ou node (front)
+        required: false
+        type: string
+        default: maven
+    secrets:
+      GH_PACKAGES_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    name: Construire et publier l'image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        if: inputs.kind == 'maven'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build the jar (parent POM from GitHub Packages)
+        if: inputs.kind == 'maven'
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: mvn --batch-mode --no-transfer-progress -s docker-maven-settings.xml clean package -DskipTests
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+  deploy:
+    name: Déployer sur Kubernetes
+    needs: image
+    runs-on: [self-hosted, shoploc-vm]
+    # un seul déploiement à la fois sur le cluster
+    concurrency:
+      group: shoploc-vm-deploy
+      cancel-in-progress: false
+
+    steps:
+      - name: Mettre à jour le service (sans coupure)
+        env:
+          SERVICE: ${{ inputs.service }}
+          BRANCH: ${{ github.ref_name }}
+          KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+        run: |
+          cd /opt/shoploc/shoploc-infrastructure
+          VM_TAG=$(grep -E '^TAG=' .env | cut -d= -f2)
+          if [ "$VM_TAG" != "$BRANCH" ]; then
+            echo "Le cluster suit TAG=$VM_TAG : rien à déployer pour la branche $BRANCH."
+            exit 0
+          fi
+          git pull --ff-only
+          # Redémarrage progressif : chaque copie est remplacée par une copie neuve
+          # (nouvelle image téléchargée) seulement quand la précédente est prête.
+          kubectl -n shoploc rollout restart deployment/"$SERVICE"
+          kubectl -n shoploc rollout status deployment/"$SERVICE" --timeout=15m
+          if [ "$SERVICE" = "config-server" ]; then
+            # nouvelle configuration : les services Java doivent la relire
+            for d in catalog-service order-service identity-service api-gateway; do
+              kubectl -n shoploc rollout restart deployment/"$d"
+            done
+            for d in catalog-service order-service identity-service api-gateway; do
+              kubectl -n shoploc rollout status deployment/"$d" --timeout=15m
+            done
+          fi
+          kubectl -n shoploc get pods -o wide
